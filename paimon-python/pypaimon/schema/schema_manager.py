@@ -17,7 +17,8 @@
 
 import re
 from collections import Counter
-from typing import List, Optional
+from string import whitespace
+from typing import List, Optional, Tuple
 
 from pypaimon.catalog.catalog_exception import (ColumnAlreadyExistException,
                                                 ColumnNotExistException)
@@ -37,7 +38,7 @@ from pypaimon.schema.data_types import (ArrayType, AtomicInteger, AtomicType, Da
                                         is_blob_file_type, is_blob_type,
                                         is_map_blob_type, reassign_field_id)
 from pypaimon.schema.schema import Schema
-from pypaimon.schema.default_value import validate_default_value
+from pypaimon.schema.default_value import _JAVA_TRIM_CHARS, validate_default_value
 from pypaimon.schema.schema_change import (AddColumn, DropColumn, RemoveOption,
                                            RenameColumn, SchemaChange,
                                            SetOption, UpdateColumnComment,
@@ -46,6 +47,11 @@ from pypaimon.schema.schema_change import (AddColumn, DropColumn, RemoveOption,
                                            UpdateColumnPosition,
                                            UpdateColumnType, UpdateComment)
 from pypaimon.schema.table_schema import TableSchema
+
+
+# Rust str::trim uses Unicode White_Space.
+_RUST_TRIM_CHARS = (whitespace + "\x85\xa0\u1680" + "".join(chr(i) for i in range(0x2000, 0x200b))
+                    + "\u2028\u2029\u202f\u205f\u3000")
 
 
 def _find_field_index(fields: List[DataField], field_name: str) -> Optional[int]:
@@ -362,6 +368,41 @@ def _parse_bucket(value: str) -> int:
 def _option_text(value) -> Optional[str]:
     # Options may be persisted as native values such as 2, True or enums; compare them as Options reads them.
     return None if value is None else OptionsUtils.convert_to_string(value)
+
+
+def _sequence_field_reader_names(entry: str) -> Tuple[str, str]:
+    return entry.strip(), entry.strip(_RUST_TRIM_CHARS)
+
+
+def _validate_sequence_field_name(name: str, option: str) -> None:
+    if not name or "," in name or _sequence_field_reader_names(name) != (name, name):
+        raise ValueError(f"Column name {name!r} cannot be represented in '{option}'.")
+
+
+def _same_sequence_field_bindings(
+    old_value, new_value, option_fields: List[DataField], current_fields: List[DataField],
+) -> bool:
+    old_text, new_text = _option_text(old_value), _option_text(new_value)
+    old_entries = old_text.split(",") if old_text is not None else []
+    new_entries = new_text.split(",") if new_text is not None else []
+    removed_entries = old_entries[len(new_entries):]
+    if len(new_entries) > len(old_entries) or any(removed_entries):
+        return False
+    option_field_ids = {field.name: field.id for field in option_fields}
+    # A trailing empty entry can bind to an empty-named column in the native reader.
+    if removed_entries and "" in option_field_ids:
+        return False
+    current_field_ids = {field.name: field.id for field in current_fields}
+
+    for old, new in zip(old_entries, new_entries):
+        reader_names = _sequence_field_reader_names(new)
+        if _sequence_field_reader_names(old) != reader_names:
+            return False
+        # A reused name can bind to a different field even when the option text is unchanged.
+        if any(option_field_ids.get(name) != current_field_ids[name]
+               for name in reader_names if name in current_field_ids):
+            return False
+    return True
 
 
 def _option_bool(value) -> bool:
@@ -1189,6 +1230,9 @@ class SchemaManager:
             ))
         highest_field_id = AtomicInteger(old_table_schema.highest_field_id)
         new_comment = old_table_schema.comment
+        sequence_option_fields = old_table_schema.fields
+        sequence_option_rename_index: Optional[int] = None
+        sequence_renames: List[Tuple[str, int]] = []
 
         # Get add_column_before_partition option
         add_column_before_partition = CoreOptions(Options(old_table_schema.options)).add_column_before_partition()
@@ -1221,6 +1265,11 @@ class SchemaManager:
                 unchanged = (_option_text(old_value) == _option_text(change.value)
                              or _is_unchanged_normalized_key(
                                  change.key, old_value, change.value, old_table_schema))
+                if change.key == CoreOptions.SEQUENCE_FIELD.key() and not _same_sequence_field_bindings(
+                    old_value, change.value, sequence_option_fields, new_fields,
+                ):
+                    sequence_option_fields = list(new_fields)
+                    sequence_option_rename_index = len(sequence_renames)
                 if unchanged:
                     continue
                 # the type decides the table implementation, and table kinds like
@@ -1253,6 +1302,9 @@ class SchemaManager:
                 )
                 _assert_not_renaming_blob_column(new_fields, change.field_names)
                 _handle_rename_column(change, new_fields)
+                if len(change.field_names) == 1:
+                    renamed = next(field for field in new_fields if field.name == change.new_name)
+                    sequence_renames.append((change.field_names[0], renamed.id))
             elif isinstance(change, DropColumn):
                 _drop_column_validation(old_table_schema, change)
                 _handle_drop_column(change, new_fields, new_options)
@@ -1285,7 +1337,10 @@ class SchemaManager:
         new_primary_keys = SchemaManager._apply_not_nested_column_rename(
             old_table_schema.primary_keys, rename_mappings
         )
-        new_options = SchemaManager._apply_rename_columns_to_options(new_options, rename_mappings)
+        new_options = SchemaManager._apply_rename_columns_to_options(
+            new_options, rename_mappings, sequence_renames, sequence_option_fields,
+            sequence_option_rename_index, new_fields
+        )
 
         new_schema = Schema(
             fields=new_fields,
@@ -1317,12 +1372,13 @@ class SchemaManager:
 
     @staticmethod
     def _apply_rename_columns_to_options(
-        options: dict, rename_mappings: dict
+        options: dict, rename_mappings: dict, sequence_renames: List[Tuple[str, int]],
+        sequence_option_fields: List[DataField], sequence_option_rename_index: Optional[int],
+        new_fields: List[DataField],
     ) -> dict:
         if not rename_mappings:
             return options
         new_options = dict(options)
-        from pypaimon.common.options.core_options import CoreOptions
 
         bucket_key = CoreOptions.BUCKET_KEY.key()
         if bucket_key in new_options:
@@ -1332,12 +1388,82 @@ class SchemaManager:
             )
             new_options[bucket_key] = ",".join(new_bucket_columns)
 
-        sequence_field = "sequence.field"
-        if sequence_field in new_options:
-            sequence_fields = new_options[sequence_field].split(",")
-            new_sequence_fields = SchemaManager._apply_not_nested_column_rename(
-                sequence_fields, rename_mappings
-            )
-            new_options[sequence_field] = ",".join(new_sequence_fields)
+        sequence_field = CoreOptions.SEQUENCE_FIELD.key()
+        raw = _option_text(new_options.get(sequence_field))
+        if raw is None:
+            return new_options
+
+        # The schema at SET takes precedence over earlier uses of a column name.
+        rename_index = sequence_option_rename_index or 0
+        prior_renames = dict(sequence_renames[:rename_index])
+        option_fields = {field.name: field.id for field in sequence_option_fields}
+        retired_names = prior_renames.keys() - option_fields.keys()
+        option_bindings = {**prior_renames, **option_fields}
+        later_renames = {}
+        for name, field_id in sequence_renames[rename_index:]:
+            later_renames.setdefault(name, field_id)
+
+        final_field_ids = {field.name: field.id for field in new_fields}
+        final_names = {field.id: field.name for field in new_fields}
+        later_bindings = {**final_field_ids, **later_renames}
+        renamed = retired_names | later_renames.keys()
+        renamed_ids = {field_id for _, field_id in sequence_renames}
+        entries = raw.split(",")
+        python_field_count = len(CoreOptions.from_dict(new_options).sequence_field())
+        # The native reader resolves trailing empty entries by name.
+        field_count = len(entries) if "" in option_bindings or "" in later_renames else python_field_count
+        for i, entry in enumerate(entries[:field_count]):
+            reader_names = _sequence_field_reader_names(entry)
+            bindings = {name: option_bindings[name] for name in reader_names if name in option_bindings}
+            if not bindings:
+                # An option can refer to a column introduced later in the batch.
+                bindings = {name: later_bindings[name] for name in reader_names if name in later_bindings}
+            legacy_name = entry.strip(_JAVA_TRIM_CHARS)
+            if not bindings:
+                # Recover a legacy name only when PyPaimon has no reader binding.
+                legacy_id = option_bindings.get(legacy_name, later_bindings.get(legacy_name))
+                if legacy_id is not None:
+                    bindings = {legacy_name: legacy_id}
+            changed_names = {
+                name for name, field_id in bindings.items()
+                if name in renamed and final_names.get(field_id) != name
+            }
+            if not changed_names:
+                # SET can name the final column directly, leaving nothing to rewrite.
+                if sequence_option_rename_index is not None:
+                    final_bindings = {final_field_ids[name] for name in reader_names if name in final_field_ids}
+                    if not final_bindings:
+                        legacy_id = final_field_ids.get(legacy_name)
+                        if legacy_id is None:
+                            raise ValueError(f"Sequence field {entry!r} cannot be found in the renamed schema.")
+                        final_bindings.add(legacy_id)
+                    for field_id in final_bindings & renamed_ids:
+                        _validate_sequence_field_name(final_names[field_id], sequence_field)
+                continue
+            field_ids = set(bindings.values())
+            if len(field_ids) != 1:
+                raise ValueError(
+                    f"Cannot rename a column referenced by an ambiguous entry in '{sequence_field}': {entry!r}."
+                )
+            new_field = final_names.get(next(iter(field_ids)))
+            if new_field is None:
+                old_field = min(changed_names)
+                raise ValueError(f"Sequence field {old_field!r} cannot be found in the renamed schema.")
+            _validate_sequence_field_name(new_field, sequence_field)
+            entries[i] = new_field
+            python_field_count = max(python_field_count, i + 1)
+        if sequence_option_rename_index is not None:
+            # Persist only entries used by at least one reader.
+            entries = entries[:field_count]
+            for reader, count in enumerate((python_field_count, field_count)):
+                seen_field_ids = set()
+                for entry in entries[:count]:
+                    name = _sequence_field_reader_names(entry)[reader]
+                    field_id = final_field_ids.get(name)
+                    if field_id is not None:
+                        if field_id in seen_field_ids:
+                            raise ValueError(f"Sequence field {name!r} is repeated.")
+                        seen_field_ids.add(field_id)
+        new_options[sequence_field] = ",".join(entries)
 
         return new_options
