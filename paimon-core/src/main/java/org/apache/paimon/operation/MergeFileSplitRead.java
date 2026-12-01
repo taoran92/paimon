@@ -420,7 +420,11 @@ public class MergeFileSplitRead implements SplitRead<KeyValue> {
         final RecordReader<KeyValue> postponeReader;
         try {
             postponeReader =
-                    postponeBuffer.createReader(keyComparator, mfFactory.create(valueType));
+                    postponeBuffer.createReader(
+                            keyComparator,
+                            realFiles.isEmpty()
+                                    ? mfFactory.create(valueType)
+                                    : mfFactory.createForPartialMerge(valueType));
         } catch (IOException | RuntimeException e) {
             postponeBuffer.clear();
             throw e;

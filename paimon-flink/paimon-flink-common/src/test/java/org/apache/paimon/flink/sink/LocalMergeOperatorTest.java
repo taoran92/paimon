@@ -58,6 +58,7 @@ import static org.apache.paimon.data.BinaryString.fromString;
 import static org.apache.paimon.types.RowKind.DELETE;
 import static org.apache.paimon.types.RowKind.UPDATE_BEFORE;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class LocalMergeOperatorTest {
 
@@ -182,6 +183,22 @@ class LocalMergeOperatorTest {
         operator.prepareSnapshotPreBarrier(1);
         assertThat(result).containsExactlyInAnyOrder("+I:a->1");
         result.clear();
+    }
+
+    @Test
+    public void testLocalRestoreAfterSequenceGroupDelete() throws Exception {
+        Map<String, String> options = new HashMap<>();
+        options.put("merge-engine", "partial-update");
+        options.put("fields.f1.sequence-group", "f2");
+        options.put("fields.f2.aggregate-function", "max");
+        options.put("fields.f3.sequence-group", "f4");
+        options.put("partial-update.remove-record-on-sequence-group", "f3");
+        prepareHashOperator(options);
+
+        processElement(DELETE, "a", 20);
+        assertThatThrownBy(() -> processElement("a", 40))
+                .isInstanceOf(UnsupportedOperationException.class)
+                .hasMessageContaining("Aggregate function 'max' does not support retraction");
     }
 
     @Test

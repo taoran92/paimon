@@ -34,6 +34,11 @@ public interface MergeFunctionFactory<T> extends Serializable {
 
     MergeFunction<T> create(@Nullable RowType readType);
 
+    /** Create a merger whose result may still be combined with older records for the key. */
+    default MergeFunction<T> createForPartialMerge(@Nullable RowType readType) {
+        return create(readType);
+    }
+
     /** Adjust read type, if no need to adjust, return the original read type. */
     default RowType adjustReadType(RowType readType) {
         return readType;

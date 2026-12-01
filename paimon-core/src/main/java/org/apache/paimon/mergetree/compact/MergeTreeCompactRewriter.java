@@ -84,7 +84,11 @@ public class MergeTreeCompactRewriter extends AbstractCompactRewriter {
         try {
             reader =
                     readerForMergeTree(
-                            sections, new ReducerMergeFunctionWrapper(mfFactory.create()));
+                            sections,
+                            new ReducerMergeFunctionWrapper(
+                                    dropDelete
+                                            ? mfFactory.create()
+                                            : mfFactory.createForPartialMerge(null)));
             if (dropDelete) {
                 reader = new DropDeleteReader(reader);
             }

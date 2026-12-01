@@ -144,6 +144,8 @@ public class PartialUpdateMergeFunction implements MergeFunction<KeyValue> {
     private KeyValue reused;
     private boolean currentDeleteRow;
     private boolean notNullColumnFilled;
+    private boolean partialMerge;
+    @Nullable private RuntimeException deferredRetraction;
 
     /**
      * If the first value is retract, and no insert record is received, the row kind should be
@@ -185,6 +187,7 @@ public class PartialUpdateMergeFunction implements MergeFunction<KeyValue> {
 
     @Override
     public void reset() {
+        this.deferredRetraction = null;
         this.currentKey = null;
         this.currentDeleteRow = false;
         this.meetInsert = false;
@@ -304,6 +307,9 @@ public class PartialUpdateMergeFunction implements MergeFunction<KeyValue> {
                     if (isSequenceField[i]) {
                         for (int fieldIndex : seqComparator.compareFields()) {
                             if (deleteGroupComparators.containsKey(fieldIndex)) {
+                                if (deferredRetraction != null) {
+                                    throw deferredRetraction;
+                                }
                                 currentDeleteRow = false;
                             }
                             row.setField(
@@ -352,6 +358,11 @@ public class PartialUpdateMergeFunction implements MergeFunction<KeyValue> {
             for (FieldsComparator comparator : deleteGroupComparators.values()) {
                 if (!isEmptySequenceGroup(kv, comparator, isProcessedSequenceField)
                         && comparator.compare(kv.value(), row) >= 0) {
+                    if (partialMerge && deferredRetraction == null) {
+                        // A DELETE can stand on its own. If this merge later emits an INSERT,
+                        // the older row will never see the DELETE or its field retractions.
+                        retractFields(kv, isProcessedSequenceField, true);
+                    }
                     currentDeleteRow = true;
                     row = new GenericRow(getters.length);
                     initRow(row, kv.value());
@@ -360,6 +371,11 @@ public class PartialUpdateMergeFunction implements MergeFunction<KeyValue> {
             }
         }
 
+        retractFields(kv, isProcessedSequenceField, false);
+    }
+
+    private void retractFields(
+            KeyValue kv, boolean[] isProcessedSequenceField, boolean stopAtDeleteGroup) {
         Set<Integer> updatedSequenceFields = new HashSet<>();
         Iterator<WrapperWithFieldIndex<FieldsComparator>> comparatorIter =
                 fieldSeqComparators.iterator();
@@ -397,30 +413,35 @@ public class PartialUpdateMergeFunction implements MergeFunction<KeyValue> {
                     if (isSequenceField[i]) {
                         for (int field : seqComparator.compareFields()) {
                             if (updatedSequenceFields.add(field)) {
+                                if (stopAtDeleteGroup
+                                        && deleteGroupComparators.containsKey(field)) {
+                                    return;
+                                }
                                 row.setField(field, getters[field].getFieldOrNull(kv.value()));
                             }
                             // Mark these sequence fields as processed
                             isProcessedSequenceField[field] = true;
                         }
-                    } else {
-                        // retract normal field
-                        if (aggregator == null) {
-                            row.setField(i, null);
-                        } else {
-                            // retract agg field
-                            Object accumulator = getters[i].getFieldOrNull(row);
-                            row.setField(
-                                    i,
-                                    aggregator.retract(
-                                            accumulator, getters[i].getFieldOrNull(kv.value())));
-                        }
+                        continue;
                     }
-                } else if (aggregator != null) {
-                    // retract agg field for old sequence
+                    if (aggregator == null) {
+                        row.setField(i, null);
+                    }
+                }
+
+                // Aggregates also retract older versions.
+                if (aggregator != null) {
                     Object accumulator = getters[i].getFieldOrNull(row);
-                    row.setField(
-                            i,
-                            aggregator.retract(accumulator, getters[i].getFieldOrNull(kv.value())));
+                    Object retract = getters[i].getFieldOrNull(kv.value());
+                    try {
+                        row.setField(i, aggregator.retract(accumulator, retract));
+                    } catch (RuntimeException e) {
+                        if (!stopAtDeleteGroup) {
+                            throw e;
+                        }
+                        deferredRetraction = e;
+                        return;
+                    }
                 }
             }
         }
@@ -600,7 +621,14 @@ public class PartialUpdateMergeFunction implements MergeFunction<KeyValue> {
         }
 
         @Override
-        public MergeFunction<KeyValue> create(@Nullable RowType readType) {
+        public MergeFunction<KeyValue> createForPartialMerge(@Nullable RowType readType) {
+            PartialUpdateMergeFunction function = create(readType);
+            function.partialMerge = true;
+            return function;
+        }
+
+        @Override
+        public PartialUpdateMergeFunction create(@Nullable RowType readType) {
             RowType targetType = readType != null ? readType : rowType;
             Map<Integer, FieldsComparator> projectedSeqComparators = new HashMap<>();
             Map<Integer, FieldAggregator> projectedAggregators = new HashMap<>();

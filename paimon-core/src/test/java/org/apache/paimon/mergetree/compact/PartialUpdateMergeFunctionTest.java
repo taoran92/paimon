@@ -1471,6 +1471,44 @@ public class PartialUpdateMergeFunctionTest {
                 .hasMessageContaining("Aggregate function 'max' does not support retraction");
     }
 
+    @Test
+    public void testRestoreAfterDeleteInPartialMerge() {
+        RowType rowType = groupDeleteRowType();
+        MergeFunctionFactory<KeyValue> factory = groupDeleteWithMax(rowType, "a");
+        MergeFunction<KeyValue> partial = factory.createForPartialMerge(null);
+        partial.reset();
+        add(partial, RowKind.DELETE, 1, 20, 1, 20, 3);
+        add(partial, 1, 30, 2, 19, 4);
+        assertThat(partial.getResult().valueKind()).isEqualTo(RowKind.DELETE);
+        assertThatThrownBy(() -> add(partial, 1, 30, 2, 40, 4))
+                .isInstanceOf(UnsupportedOperationException.class)
+                .hasMessageContaining("Aggregate function 'max' does not support retraction");
+
+        // The next key has no pending retraction.
+        partial.reset();
+        add(partial, 2, 30, 2, 40, 4);
+        validate(partial, 2, 30, 2, 40, 4);
+
+        // When older rows are available, the accepted DELETE can be resolved immediately.
+        MergeFunction<KeyValue> complete = factory.create();
+        complete.reset();
+        add(complete, 1, 10, 100, 10, 3);
+        add(complete, RowKind.DELETE, 1, 20, 1, 20, 3);
+        add(complete, 1, 30, 2, 40, 4);
+        validate(complete, 1, 30, 2, 40, 4);
+    }
+
+    @Test
+    public void testPartialRestoreWhenDeleteGroupPrecedesMax() {
+        RowType rowType = groupDeleteRowType().project(new String[] {"id", "a", "b", "v", "w"});
+        MergeFunction<KeyValue> partial =
+                groupDeleteWithMax(rowType, "a").createForPartialMerge(null);
+        partial.reset();
+        add(partial, RowKind.DELETE, 1, 20, 20, 3, 1);
+        add(partial, 1, 40, 30, 4, 2);
+        validate(partial, 1, 40, 30, 4, 2);
+    }
+
     private static RowType groupDeleteRowType() {
         return RowType.builder()
                 .field("id", DataTypes.INT())

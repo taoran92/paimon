@@ -188,6 +188,16 @@ public class LookupMergeFunction implements MergeFunction<KeyValue> {
 
         @Override
         public MergeFunction<KeyValue> create(@Nullable RowType readType) {
+            return wrap(readType, wrapped.create(readType));
+        }
+
+        @Override
+        public MergeFunction<KeyValue> createForPartialMerge(@Nullable RowType readType) {
+            return wrap(readType, wrapped.createForPartialMerge(readType));
+        }
+
+        private MergeFunction<KeyValue> wrap(
+                @Nullable RowType readType, MergeFunction<KeyValue> mergeFunction) {
             RowType bufferType = valueType;
             if (readType != null) {
                 // PR #9978(https://github.com/apache/paimon/pull/9978) makes some fields nullable
@@ -207,8 +217,7 @@ public class LookupMergeFunction implements MergeFunction<KeyValue> {
                 }
                 bufferType = readType.copy(bufferFields);
             }
-            return new LookupMergeFunction(
-                    wrapped.create(readType), options, keyType, bufferType, ioManager);
+            return new LookupMergeFunction(mergeFunction, options, keyType, bufferType, ioManager);
         }
 
         @Override

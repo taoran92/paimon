@@ -239,7 +239,7 @@ public class KeyValueFileStoreWrite extends MemoryFileStoreWrite<KeyValue> {
                 compactManager,
                 restoredMaxSeqNumber,
                 keyComparator,
-                mfFactory.create(),
+                mfFactory.createForPartialMerge(null),
                 writerFactory,
                 options.commitForceCompact(),
                 options.changelogProducer(),

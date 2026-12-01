@@ -22,6 +22,7 @@ import org.apache.paimon.catalog.Catalog;
 import org.apache.paimon.catalog.CatalogContext;
 import org.apache.paimon.catalog.CatalogFactory;
 import org.apache.paimon.catalog.Identifier;
+import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalRow;
@@ -46,11 +47,13 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Test partial update table. */
 public class PartialUpdateTableTest {
@@ -105,18 +108,7 @@ public class PartialUpdateTableTest {
     @MethodSource("sequenceGroupDeleteColumnOrders")
     public void testSequenceGroupDeletesRowRegardlessOfColumnOrder(
             String columnOrder, GenericRow insert, GenericRow delete) throws Exception {
-        Schema.Builder schema = Schema.newBuilder();
-        for (String column : columnOrder.split(",")) {
-            schema.column(column, DataTypes.INT());
-        }
-        schema.primaryKey("id")
-                .option("bucket", "1")
-                .option("write-only", "true")
-                .option("merge-engine", "partial-update")
-                .option("fields.a.sequence-group", "v")
-                .option("fields.b.sequence-group", "w")
-                .option("fields.w.aggregate-function", "max")
-                .option("partial-update.remove-record-on-sequence-group", "a");
+        Schema.Builder schema = sequenceGroupDeleteSchema(columnOrder).option("write-only", "true");
         Identifier id = Identifier.create("my_db", columnOrder.replace(',', '_'));
         catalog.createTable(id, schema.build(), false);
         Table table = catalog.getTable(id);
@@ -133,6 +125,56 @@ public class PartialUpdateTableTest {
         try (CloseableIterator<InternalRow> rows =
                 read.newRead().createReader(read.newScan().plan()).toCloseableIterator()) {
             assertThat(rows.hasNext()).isFalse();
+        }
+    }
+
+    private static Schema.Builder sequenceGroupDeleteSchema(String columnOrder) {
+        Schema.Builder schema = Schema.newBuilder();
+        for (String column : columnOrder.split(",")) {
+            schema.column(column, DataTypes.INT());
+        }
+        return schema.primaryKey("id")
+                .option("bucket", "1")
+                .option("merge-engine", "partial-update")
+                .option("fields.a.sequence-group", "v")
+                .option("fields.b.sequence-group", "w")
+                .option("fields.w.aggregate-function", "max")
+                .option("partial-update.remove-record-on-sequence-group", "a");
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testPartialMergeCannotHideStaleDeleteOnRestore(boolean compact) throws Exception {
+        Schema schema =
+                sequenceGroupDeleteSchema("id,b,w,a,v")
+                        .option("write-only", String.valueOf(!compact))
+                        .option("num-levels", "4")
+                        .option("num-sorted-run.compaction-trigger", "3")
+                        .option("compaction.size-ratio", "100")
+                        .build();
+        Identifier id = Identifier.create("my_db", compact ? "compact_restore" : "buffer_restore");
+        catalog.createTable(id, schema, false);
+        StreamWriteBuilder writer = catalog.getTable(id).newStreamWriteBuilder();
+        try (StreamTableWrite write = writer.newWrite();
+                StreamTableCommit commit = writer.newCommit()) {
+            write.write(GenericRow.of(1, 10, 100, 30, 3));
+            if (compact) {
+                // Keep this larger, older run out of the next incremental compaction.
+                for (int i = 2; i <= 5000; i++) {
+                    write.write(GenericRow.of(i, i, i, i, i));
+                }
+                write.compact(BinaryRow.EMPTY_ROW, 0, true);
+            }
+            commit.commit(0, write.prepareCommit(true, 0));
+
+            write.write(GenericRow.ofKind(RowKind.DELETE, 1, 20, 1, 20, 3));
+            if (compact) {
+                commit.commit(1, write.prepareCommit(true, 1));
+            }
+            write.write(GenericRow.of(1, 30, 2, 40, 4));
+            assertThatThrownBy(() -> write.prepareCommit(true, 2))
+                    .hasStackTraceContaining(
+                            "Aggregate function 'max' does not support retraction");
         }
     }
 

@@ -103,7 +103,7 @@ public class LocalMergeOperator extends AbstractStreamOperator<InternalRow>
 
         rowKindGenerator = RowKindGenerator.create(schema, options);
         MergeFunction<KeyValue> mergeFunction =
-                PrimaryKeyTableUtils.createMergeFunctionFactory(schema).create();
+                PrimaryKeyTableUtils.createMergeFunctionFactory(schema).createForPartialMerge(null);
 
         boolean canHashMerger = true;
         for (DataField field : valueType.getFields()) {
