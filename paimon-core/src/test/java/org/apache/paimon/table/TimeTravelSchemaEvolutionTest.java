@@ -19,23 +19,36 @@
 package org.apache.paimon.table;
 
 import org.apache.paimon.CoreOptions;
+import org.apache.paimon.FileStore;
+import org.apache.paimon.Snapshot;
+import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.Blob;
 import org.apache.paimon.data.BlobDescriptor;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalRow;
+import org.apache.paimon.operation.FileStoreWrite;
 import org.apache.paimon.schema.Schema;
 import org.apache.paimon.schema.SchemaChange;
 import org.apache.paimon.schema.TableSchema;
+import org.apache.paimon.table.sink.BatchTableCommit;
+import org.apache.paimon.table.sink.BatchWriteBuilder;
+import org.apache.paimon.table.sink.PostponeFixedBucketWriteBuilder;
+import org.apache.paimon.table.sink.TableWriteImpl;
 import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.DataTypes;
+import org.apache.paimon.types.RowKind;
+import org.apache.paimon.utils.InstantiationUtil;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.nio.file.Files;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
@@ -44,8 +57,10 @@ import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assertions.tuple;
+import static org.assertj.core.api.SoftAssertions.assertSoftly;
 
-/** Tests for time travel across changes to directive-managed columns. */
+/** Tests for time travel across schema changes. */
 public class TimeTravelSchemaEvolutionTest extends TableTestBase {
 
     @ParameterizedTest
@@ -217,6 +232,461 @@ public class TimeTravelSchemaEvolutionTest extends TableTestBase {
                                                 CoreOptions.SCAN_SNAPSHOT_ID.key(), "1"))
                                 .options())
                 .doesNotContainKey(CoreOptions.VECTOR_FIELD.key());
+    }
+
+    @ParameterizedTest
+    @CsvSource({"ts, event_time", "amount, total", "tax, vat"})
+    public void testTimeTravelAfterSequenceGroupRename(String from, String to) throws Exception {
+        Schema schema =
+                partialUpdateSchema()
+                        .option(CoreOptions.SEQUENCE_FIELD.key(), "ts")
+                        .option("fields.ts.sequence-group.sort-order", "descending")
+                        .option("partial-update.remove-record-on-sequence-group", "ts")
+                        .build();
+        catalog.createTable(identifier(), schema, false);
+        FileStoreTable table = getTableDefault();
+        write(table, GenericRow.of(1, 100, 7, 9));
+        table.createTag("before", 1);
+        catalog.alterTable(identifier(), SchemaChange.renameColumn(from, to), false);
+
+        FileStoreTable current = getTableDefault();
+        for (String version : Arrays.asList("1", "before")) {
+            FileStoreTable historical =
+                    current.copy(Collections.singletonMap(CoreOptions.SCAN_VERSION.key(), version));
+            assertThat(historical.rowType()).isEqualTo(table.rowType());
+            assertThat(read(historical))
+                    .extracting(
+                            r -> r.getInt(0), r -> r.getInt(1), r -> r.getInt(2), r -> r.getInt(3))
+                    .containsExactly(tuple(1, 100, 7, 9));
+            assertThat(historical.options())
+                    .containsEntry(CoreOptions.SEQUENCE_FIELD.key(), "ts")
+                    .containsEntry("fields.ts.sequence-group.sort-order", "descending")
+                    .containsEntry("partial-update.remove-record-on-sequence-group", "ts");
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"2", "before"})
+    public void testTimeTravelAfterSwappingSequenceGroupColumns(String version) throws Exception {
+        Schema schema =
+                partialUpdateSchema().option("fields.amount.aggregate-function", "sum").build();
+        catalog.createTable(identifier(), schema, false);
+        FileStoreTable table = getTableDefault();
+        write(table, GenericRow.of(1, 100, 7, 9));
+        write(table, GenericRow.of(1, 101, 5, 1));
+        table.createTag("before", 2);
+
+        // Both names still exist, but the current "tax" is the historical "amount".
+        catalog.alterTable(identifier(), SchemaChange.renameColumn("amount", "tmp"), false);
+        catalog.alterTable(identifier(), SchemaChange.renameColumn("tax", "amount"), false);
+        catalog.alterTable(identifier(), SchemaChange.renameColumn("tmp", "tax"), false);
+        FileStoreTable current = getTableDefault();
+        assertThat(read(current, new int[] {2, 3}))
+                .extracting(r -> r.getInt(0), r -> r.getInt(1))
+                .containsExactly(tuple(12, 1));
+        FileStoreTable historical =
+                current.copy(Collections.singletonMap(CoreOptions.SCAN_VERSION.key(), version));
+        assertThat(historical.rowType()).isEqualTo(table.rowType());
+        List<InternalRow> rows = read(historical);
+        List<InternalRow> amounts = read(historical, new int[] {2});
+        assertSoftly(
+                softly -> {
+                    softly.assertThat(rows)
+                            .extracting(
+                                    r -> r.getInt(0),
+                                    r -> r.getInt(1),
+                                    r -> r.getInt(2),
+                                    r -> r.getInt(3))
+                            .containsExactly(tuple(1, 101, 12, 1));
+                    softly.assertThat(amounts).extracting(r -> r.getInt(0)).containsExactly(12);
+                });
+    }
+
+    @Test
+    public void testTimeTravelPreservesOverridesAndUnrelatedGroups() throws Exception {
+        String function = "fields.amount.aggregate-function";
+        writeTwoGroups(function);
+        catalog.alterTable(identifier(), SchemaChange.renameColumn("amount", "total"), false);
+        catalog.alterTable(
+                identifier(),
+                Arrays.asList(
+                        SchemaChange.removeOption("fields.ts.sequence-group"),
+                        SchemaChange.setOption(
+                                "fields.total.aggregate-function", "last_non_null_value"),
+                        SchemaChange.setOption("fields.tax.aggregate-function", "max")),
+                false);
+
+        FileStoreTable current = getTableDefault();
+        Map<String, String> scan =
+                Collections.singletonMap(CoreOptions.SCAN_SNAPSHOT_ID.key(), "2");
+        // total has left its group, but its old name amount still needs the original SUM.
+        // The other group still uses the current MAX, even on the old snapshot.
+        assertThat(read(current.copy(scan)))
+                .extracting(r -> r.getInt(2), r -> r.getInt(3))
+                .containsExactly(tuple(12, 9));
+
+        Map<String, String> overrides = new HashMap<>(scan);
+        overrides.put(function, "max");
+        assertThat(read(current.copy(overrides), new int[] {2}))
+                .extracting(r -> r.getInt(0))
+                .containsExactly(7);
+
+        FileStoreTable withoutSum =
+                current.copyWithoutTimeTravel(Collections.singletonMap(function, null));
+        assertThat(read(withoutSum.copy(scan), new int[] {2}))
+                .extracting(r -> r.getInt(0))
+                .containsExactly(5);
+    }
+
+    @Test
+    public void testTimeTravelAfterReplacingSequenceGroupWithRowDeletion() throws Exception {
+        catalog.createTable(identifier(), partialUpdateSchema().build(), false);
+        FileStoreTable table = getTableDefault();
+        write(table, GenericRow.of(1, 101, 7, 9));
+        write(table, GenericRow.of(1, 100, 5, 1));
+        catalog.alterTable(identifier(), SchemaChange.renameColumn("amount", "total"), false);
+        catalog.alterTable(
+                identifier(),
+                Arrays.asList(
+                        SchemaChange.removeOption("fields.ts.sequence-group"),
+                        SchemaChange.setOption(
+                                CoreOptions.PARTIAL_UPDATE_REMOVE_RECORD_ON_DELETE.key(), "true")),
+                false);
+
+        FileStoreTable current = getTableDefault();
+        write(current, GenericRow.ofKind(RowKind.DELETE, 1, 100, 5, 1));
+        FileStoreTable historical =
+                current.copy(Collections.singletonMap(CoreOptions.SCAN_VERSION.key(), "2"));
+        assertThat(read(historical, new int[] {2})).extracting(r -> r.getInt(0)).containsExactly(7);
+        assertThat(read(current)).isEmpty();
+
+        // A scan option on the compaction job must not change how it merges the latest files.
+        compact(InstantiationUtil.clone(historical), BinaryRow.EMPTY_ROW, 0);
+        assertThat(current.latestSnapshot().get().commitKind())
+                .isEqualTo(Snapshot.CommitKind.COMPACT);
+        assertThat(read(getTableDefault())).isEmpty();
+        assertThat(read(historical, new int[] {2})).extracting(r -> r.getInt(0)).containsExactly(7);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testCompactionAfterRemovingRenamedSequenceGroup(boolean clearScan)
+            throws Exception {
+        catalog.createTable(identifier(), partialUpdateSchema().build(), false);
+        write(getTableDefault(), GenericRow.of(1, 100, 7, 9));
+        catalog.alterTable(identifier(), SchemaChange.renameColumn("amount", "total"), false);
+        catalog.alterTable(
+                identifier(), SchemaChange.removeOption("fields.ts.sequence-group"), false);
+
+        FileStoreTable current = getTableDefault();
+        // Outside the group a null update preserves the previous value.
+        write(current, GenericRow.of(1, 101, null, 1));
+        GenericRow expected = GenericRow.of(1, 101, 7, 1);
+        assertThat(read(current)).containsExactly(expected);
+        String snapshot = CoreOptions.SCAN_SNAPSHOT_ID.key();
+        FileStoreTable table = current.copy(Collections.singletonMap(snapshot, "1"));
+        if (clearScan) {
+            Map<String, String> reset = new HashMap<>();
+            reset.put(snapshot, null);
+            reset.put(CoreOptions.SCAN_MODE.key(), "latest-full");
+            table = table.copy(reset);
+            assertThat(table.rowType()).isEqualTo(current.rowType());
+            assertThat(read(table)).containsExactly(expected);
+        }
+
+        compact(table, BinaryRow.EMPTY_ROW, 0);
+        assertThat(current.latestSnapshot().get().commitKind())
+                .isEqualTo(Snapshot.CommitKind.COMPACT);
+        assertThat(read(getTableDefault())).containsExactly(expected);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testCompactionAfterChangingDefaultAggregation(boolean refresh) throws Exception {
+        String function = CoreOptions.FIELDS_DEFAULT_AGG_FUNC.key();
+        writeTwoGroups(function);
+        getTableDefault().createTag("before", 2);
+        catalog.alterTable(identifier(), SchemaChange.renameColumn("amount", "total"), false);
+
+        Map<String, String> scan = new HashMap<>();
+        scan.put(CoreOptions.SCAN_VERSION.key(), "before");
+        scan.put(CoreOptions.SCAN_MODE.key(), "from-snapshot");
+        FileStoreTable historical = getTableDefault().copy(scan);
+        catalog.alterTable(identifier(), SchemaChange.setOption(function, "max"), false);
+        compact(refresh ? historical.copyWithLatestSchema() : historical, BinaryRow.EMPTY_ROW, 0);
+
+        // The tag still uses SUM, while the compacted files must contain the current MAX.
+        assertThat(read(historical, new int[] {2}))
+                .extracting(r -> r.getInt(0))
+                .containsExactly(12);
+        assertThat(read(getTableDefault(), new int[] {2}))
+                .extracting(r -> r.getInt(0))
+                .containsExactly(7);
+    }
+
+    @Test
+    public void testCompactionThroughHistoricalStore() throws Exception {
+        catalog.createTable(identifier(), partialUpdateSchema().build(), false);
+        write(getTableDefault(), GenericRow.of(1, 100, 7, 9), GenericRow.of(2, 100, 8, 9));
+        catalog.alterTable(identifier(), SchemaChange.renameColumn("amount", "total"), false);
+        // Initialize the store before the merge rules change, then create its writer afterwards.
+        FileStoreTable historical =
+                getTableDefault()
+                        .copy(Collections.singletonMap(CoreOptions.SCAN_SNAPSHOT_ID.key(), "1"));
+        FileStore<?> historicalStore = historical.store();
+
+        catalog.alterTable(
+                identifier(),
+                Arrays.asList(
+                        SchemaChange.removeOption("fields.ts.sequence-group"),
+                        SchemaChange.setOption(
+                                CoreOptions.PARTIAL_UPDATE_REMOVE_RECORD_ON_DELETE.key(), "true")),
+                false);
+        FileStoreTable current = getTableDefault();
+        write(
+                current,
+                GenericRow.of(1, 101, null, 1),
+                GenericRow.ofKind(RowKind.DELETE, 2, null, null, null));
+        GenericRow expected = GenericRow.of(1, 101, 7, 1);
+        assertThat(read(current)).containsExactly(expected);
+
+        String user = "compact";
+        FileStoreWrite<?> writer = historicalStore.newWrite(user);
+        try (BatchTableCommit commit = historical.newCommit(user)) {
+            writer.compact(BinaryRow.EMPTY_ROW, 0, true);
+            commit.commit(writer.prepareCommit(true, BatchWriteBuilder.COMMIT_IDENTIFIER));
+        } finally {
+            writer.close();
+        }
+
+        assertThat(current.latestSnapshot().get().commitKind())
+                .isEqualTo(Snapshot.CommitKind.COMPACT);
+        assertThat(read(getTableDefault())).containsExactly(expected);
+        assertThat(read(historical, new int[] {2}))
+                .extracting(row -> row.getInt(0))
+                .containsExactlyInAnyOrder(7, 8);
+    }
+
+    @Test
+    public void testWriteThroughHistoricalSchemaAfterReorderingColumns() throws Exception {
+        catalog.createTable(identifier(), partialUpdateSchema().build(), false);
+        write(getTableDefault(), GenericRow.of(1, 100, 7, 9));
+        catalog.alterTable(identifier(), SchemaChange.renameColumn("amount", "total"), false);
+        FileStoreTable historical =
+                getTableDefault()
+                        .copy(Collections.singletonMap(CoreOptions.SCAN_SNAPSHOT_ID.key(), "1"));
+        catalog.alterTable(
+                identifier(),
+                Arrays.asList(
+                        SchemaChange.removeOption("fields.ts.sequence-group"),
+                        SchemaChange.updateColumnPosition(SchemaChange.Move.last("total"))),
+                false);
+
+        write(getTableDefault(), GenericRow.of(1, 101, 1, null));
+        // The historical writer still accepts (id, ts, amount, tax).
+        write(historical, GenericRow.of(2, 110, 88, 77));
+        compact(historical, BinaryRow.EMPTY_ROW, 0);
+        assertThat(read(getTableDefault()))
+                .containsExactlyInAnyOrder(
+                        GenericRow.of(1, 101, 1, 7), GenericRow.of(2, 110, 77, 88));
+        assertThat(read(historical)).containsExactly(GenericRow.of(1, 100, 7, 9));
+    }
+
+    @Test
+    public void testHistoricalPostponeFixedBucketWriteAfterReorderingColumns() throws Exception {
+        catalog.createTable(
+                identifier(),
+                partialUpdateSchema().option(CoreOptions.BUCKET.key(), "-2").build(),
+                false);
+        writeFixedBucket(getTableDefault(), GenericRow.of(1, 100, 7, 9));
+        catalog.alterTable(identifier(), SchemaChange.renameColumn("amount", "total"), false);
+        catalog.alterTable(
+                identifier(),
+                SchemaChange.updateColumnPosition(SchemaChange.Move.last("total")),
+                false);
+        FileStoreTable historical =
+                getTableDefault()
+                        .copy(Collections.singletonMap(CoreOptions.SCAN_SNAPSHOT_ID.key(), "1"));
+        writeFixedBucket(historical, GenericRow.of(2, 110, 88, 77));
+        assertThat(read(getTableDefault()))
+                .containsExactlyInAnyOrder(
+                        GenericRow.of(1, 100, 9, 7), GenericRow.of(2, 110, 77, 88));
+    }
+
+    private static void writeFixedBucket(FileStoreTable table, GenericRow row) throws Exception {
+        PostponeFixedBucketWriteBuilder builder = table.newPostponeFixedBucketWriteBuilder();
+        try (TableWriteImpl<?> writer = builder.newWrite();
+                BatchTableCommit commit = builder.newCommit()) {
+            writer.writeAndReturn(row, 0, 1);
+            commit.commit(writer.prepareCommit());
+        }
+    }
+
+    @Test
+    public void testTimeTravelAfterReassigningSequenceGroups() throws Exception {
+        writeTwoGroups("fields.amount.aggregate-function");
+        catalog.alterTable(identifier(), SchemaChange.renameColumn("ts", "event_time"), false);
+        catalog.alterTable(
+                identifier(),
+                Arrays.asList(
+                        SchemaChange.setOption("fields.event_time.sequence-group", "tax"),
+                        SchemaChange.setOption("fields.other_ts.sequence-group", "amount"),
+                        SchemaChange.removeOption("fields.amount.aggregate-function"),
+                        SchemaChange.setOption("fields.tax.aggregate-function", "sum")),
+                false);
+
+        FileStoreTable historical =
+                getTableDefault()
+                        .copy(Collections.singletonMap(CoreOptions.SCAN_VERSION.key(), "2"));
+        assertThat(read(historical))
+                .extracting(r -> r.getInt(2), r -> r.getInt(3))
+                .containsExactly(tuple(12, 1));
+    }
+
+    @Test
+    public void testTimeTravelAfterMovingDefaultSumToRenamedColumn() throws Exception {
+        String defaultFunction = CoreOptions.FIELDS_DEFAULT_AGG_FUNC.key();
+        writeTwoGroups(defaultFunction);
+        catalog.alterTable(
+                identifier(),
+                Arrays.asList(
+                        SchemaChange.removeOption(defaultFunction),
+                        SchemaChange.setOption("fields.amount.aggregate-function", "sum")),
+                false);
+        catalog.alterTable(identifier(), SchemaChange.renameColumn("amount", "total"), false);
+
+        FileStoreTable current = getTableDefault();
+        Map<String, String> scan = Collections.singletonMap(CoreOptions.SCAN_VERSION.key(), "2");
+        FileStoreTable historical = current.copy(scan);
+        // Both schemas sum the same field, but only the old one uses the table default.
+        assertThat(read(historical))
+                .extracting(r -> r.getInt(2), r -> r.getInt(3))
+                .containsExactly(tuple(12, 1));
+
+        Map<String, String> overrides = new HashMap<>(scan);
+        overrides.put(defaultFunction, "max");
+        assertThat(read(current.copy(overrides), new int[] {2}))
+                .extracting(r -> r.getInt(0))
+                .containsExactly(7);
+        FileStoreTable changed = historical.copy(Collections.singletonMap(defaultFunction, "max"));
+        assertThat(read(changed, new int[] {2})).extracting(r -> r.getInt(0)).containsExactly(7);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"amount", "ts"})
+    public void testTimeTravelKeepsAggregationOfUnchangedGroupMember(String swapWithFee)
+            throws Exception {
+        Schema schema =
+                partialUpdateSchema()
+                        .column("fee", DataTypes.INT())
+                        .option("fields.ts.sequence-group", "amount,tax,fee")
+                        .build();
+        catalog.createTable(identifier(), schema, false);
+        FileStoreTable table = getTableDefault();
+        write(table, GenericRow.of(1, 100, 7, 9, 2));
+        write(table, GenericRow.of(1, 101, 5, 1, 3));
+        catalog.alterTable(identifier(), SchemaChange.renameColumn(swapWithFee, "tmp"), false);
+        catalog.alterTable(identifier(), SchemaChange.renameColumn("fee", swapWithFee), false);
+        catalog.alterTable(identifier(), SchemaChange.renameColumn("tmp", "fee"), false);
+        catalog.alterTable(
+                identifier(),
+                SchemaChange.setOption("fields.tax.aggregate-function", "max"),
+                false);
+
+        // The same field ID still orders tax, even when its name changes from ts to fee.
+        FileStoreTable historical =
+                getTableDefault()
+                        .copy(Collections.singletonMap(CoreOptions.SCAN_SNAPSHOT_ID.key(), "2"));
+        assertThat(read(historical, new int[] {3})).extracting(r -> r.getInt(0)).containsExactly(9);
+    }
+
+    @Test
+    public void testTimeTravelThroughIntermediateSchemaAndBackToLatest() throws Exception {
+        writeTwoGroups("fields.amount.aggregate-function");
+        catalog.alterTable(
+                identifier(),
+                SchemaChange.setOption("fields.amount.aggregate-function", "max"),
+                false);
+        write(getTableDefault(), GenericRow.of(2, 100, 9, 4, 100));
+        catalog.alterTable(identifier(), SchemaChange.renameColumn("amount", "total"), false);
+
+        FileStoreTable current = getTableDefault();
+        String snapshot = CoreOptions.SCAN_SNAPSHOT_ID.key();
+        FileStoreTable intermediate =
+                InstantiationUtil.clone(current.copy(Collections.singletonMap(snapshot, "3")));
+        Map<String, String> scan = Collections.singletonMap(snapshot, "2");
+        for (FileStoreTable source : Arrays.asList(current, intermediate)) {
+            assertThat(read(source.copy(scan), new int[] {2}))
+                    .extracting(r -> r.getInt(0))
+                    .containsExactly(12);
+        }
+
+        Map<String, String> clearScan = new HashMap<>();
+        clearScan.put(snapshot, null);
+        clearScan.put(CoreOptions.SCAN_MODE.key(), null);
+        FileStoreTable latest = current.copy(scan).copyWithLatestSchema().copy(clearScan);
+        assertThat(read(latest))
+                .extracting(r -> r.getInt(0), r -> r.getInt(2))
+                .containsExactlyInAnyOrder(tuple(1, 7), tuple(2, 9));
+    }
+
+    @Test
+    public void testTimeTravelBeforeDefaultAggregationWasAdded() throws Exception {
+        writeTwoGroups("fields.tax.aggregate-function");
+        catalog.alterTable(
+                identifier(),
+                Arrays.asList(
+                        SchemaChange.removeOption("fields.tax.aggregate-function"),
+                        SchemaChange.setOption(CoreOptions.SEQUENCE_FIELD.key(), "tax"),
+                        SchemaChange.setOption(CoreOptions.FIELDS_DEFAULT_AGG_FUNC.key(), "sum"),
+                        SchemaChange.setOption("fields.amount.aggregate-function", "last_value")),
+                false);
+        catalog.alterTable(identifier(), SchemaChange.renameColumn("amount", "total"), false);
+
+        // Only tax inherits the new default. It can also be a sequence field because
+        // its aggregation is not explicitly configured.
+        FileStoreTable current = getTableDefault();
+        FileStoreTable historical =
+                current.copy(Collections.singletonMap(CoreOptions.SCAN_SNAPSHOT_ID.key(), "2"));
+        for (FileStoreTable table : Arrays.asList(current, historical)) {
+            assertThat(read(table))
+                    .extracting(r -> r.getInt(2), r -> r.getInt(3))
+                    .containsExactly(tuple(5, 10));
+        }
+        assertThatThrownBy(
+                        () ->
+                                historical
+                                        .copy(
+                                                Collections.singletonMap(
+                                                        "fields.tax.aggregate-function", "max"))
+                                        .store())
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Should not define aggregation on sequence field: 'tax'");
+    }
+
+    private void writeTwoGroups(String sumOption) throws Exception {
+        Schema schema =
+                partialUpdateSchema()
+                        .column("other_ts", DataTypes.INT())
+                        .option("fields.other_ts.sequence-group", "tax")
+                        .option(sumOption, "sum")
+                        .build();
+        catalog.createTable(identifier(), schema, false);
+        FileStoreTable table = getTableDefault();
+        write(table, GenericRow.of(1, 100, 7, 9, 100));
+        write(table, GenericRow.of(1, 101, 5, 1, 101));
+    }
+
+    private static Schema.Builder partialUpdateSchema() {
+        return Schema.newBuilder()
+                .column("id", DataTypes.INT())
+                .column("ts", DataTypes.INT())
+                .column("amount", DataTypes.INT())
+                .column("tax", DataTypes.INT())
+                .primaryKey("id")
+                .option(CoreOptions.MERGE_ENGINE.key(), "partial-update")
+                .option(CoreOptions.BUCKET.key(), "1")
+                .option("fields.ts.sequence-group", "amount");
     }
 
     @Test

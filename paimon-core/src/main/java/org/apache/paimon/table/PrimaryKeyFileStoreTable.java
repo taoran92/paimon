@@ -115,6 +115,7 @@ public class PrimaryKeyFileStoreTable extends AbstractFileStoreTable {
             mfFactory = LookupMergeFunction.wrap(mfFactory, options, keyType, valueType);
         }
 
+        // A historical scan must not change how a writer merges the latest files.
         return new KeyValueFileStore(
                 fileIO(),
                 schemaManager(),
@@ -127,7 +128,10 @@ public class PrimaryKeyFileStoreTable extends AbstractFileStoreTable {
                 extractor,
                 mfFactory,
                 identifier(),
-                catalogEnvironment);
+                catalogEnvironment,
+                hasHistoricalSequenceGroups()
+                        ? () -> (KeyValueFileStore) copyWithLatestSchema().store()
+                        : null);
     }
 
     @Override
