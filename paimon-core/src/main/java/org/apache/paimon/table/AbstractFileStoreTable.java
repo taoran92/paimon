@@ -396,11 +396,8 @@ abstract class AbstractFileStoreTable implements FileStoreTable {
                 if (store == null) {
                     CoreOptions options = coreOptions();
                     TableSchema runtimeSchema = tableSchema.copy(options.toMap());
-                    Set<String> dynamicOptionKeys =
-                            new HashSet<>(options.toConfiguration().dynamicOptions().keySet());
-                    if (appliedDynamicOptionKeys != null) {
-                        dynamicOptionKeys.addAll(appliedDynamicOptionKeys);
-                    }
+                    Set<String> dynamicOptionKeys = copyDynamicOptionKeys();
+                    dynamicOptionKeys.addAll(options.toConfiguration().dynamicOptions().keySet());
                     SchemaValidation.validateTableSchema(
                             withoutIcebergMirror(runtimeSchema), dynamicOptionKeys);
                     store = createStore(runtimeSchema);
@@ -501,10 +498,8 @@ abstract class AbstractFileStoreTable implements FileStoreTable {
         // copy a new table schema to contain dynamic options
         TableSchema newTableSchema = tableSchema.copy(newOptions.toMap());
 
-        Set<String> mergedDynamicOptionKeys = new HashSet<>(dynamicOptions.keySet());
-        if (appliedDynamicOptionKeys != null) {
-            mergedDynamicOptionKeys.addAll(appliedDynamicOptionKeys);
-        }
+        Set<String> mergedDynamicOptionKeys = copyDynamicOptionKeys();
+        mergedDynamicOptionKeys.addAll(dynamicOptions.keySet());
 
         if (tryTimeTravel) {
             // see if merged options contain time travel option
@@ -522,7 +517,31 @@ abstract class AbstractFileStoreTable implements FileStoreTable {
                     () -> schemaManager().listAll(), new CoreOptions(newTableSchema.options()));
         }
 
-        FileStoreTable copied = copy(newTableSchema);
+        return copyWithOptions(newTableSchema, dynamicOptions, mergedDynamicOptionKeys);
+    }
+
+    final Set<String> copyDynamicOptionKeys() {
+        return appliedDynamicOptionKeys == null
+                ? new HashSet<>()
+                : new HashSet<>(appliedDynamicOptionKeys);
+    }
+
+    /**
+     * Copies the table with the current schema or the schema selected by time travel.
+     *
+     * <p>Passing {@code dynamicOptions} separately preserves explicit removals and settings that
+     * match the existing value. Subclasses can bind both to fields in {@code targetSchema}.
+     *
+     * @param targetSchema the selected schema with merged options
+     * @param dynamicOptions options supplied for this copy only, with {@code null} for removals
+     * @param mergedDynamicOptionKeys dynamic option keys from this and previous copies, including
+     *     removed keys
+     */
+    protected FileStoreTable copyWithOptions(
+            TableSchema targetSchema,
+            Map<String, String> dynamicOptions,
+            Set<String> mergedDynamicOptionKeys) {
+        FileStoreTable copied = copy(targetSchema);
         if (copied instanceof AbstractFileStoreTable) {
             ((AbstractFileStoreTable) copied).appliedDynamicOptionKeys = mergedDynamicOptionKeys;
         }
@@ -536,11 +555,24 @@ abstract class AbstractFileStoreTable implements FileStoreTable {
             TableSchema latestSchema = optionalLatestSchema.get();
             Map<String, String> mergedOptions = new HashMap<>(latestSchema.options());
             mergedOptions.putAll(tableSchema.options());
-            TableSchema newTableSchema = latestSchema.copy(mergedOptions);
-            return copy(newTableSchema);
+            return copyWithLatestSchema(latestSchema, mergedOptions);
         } else {
             return this;
         }
+    }
+
+    /**
+     * Copies the table using the latest persisted schema and the merged options.
+     *
+     * <p>Subclasses can restore schema-specific settings from {@code latestSchema.options()} before
+     * reapplying explicit overrides to {@code mergedOptions}.
+     *
+     * @param latestSchema the latest persisted schema with its original options
+     * @param mergedOptions a mutable map in which the current table's options take precedence
+     */
+    protected FileStoreTable copyWithLatestSchema(
+            TableSchema latestSchema, Map<String, String> mergedOptions) {
+        return copy(latestSchema.copy(mergedOptions));
     }
 
     /** Tables the mirror cannot publish must still load; every commit still checks them. */
@@ -552,13 +584,18 @@ abstract class AbstractFileStoreTable implements FileStoreTable {
 
     @Override
     public FileStoreTable copy(TableSchema newTableSchema) {
+        return copy(newTableSchema, appliedDynamicOptionKeys);
+    }
+
+    final AbstractFileStoreTable copy(
+            TableSchema newTableSchema, @Nullable Set<String> dynamicOptionKeys) {
         AbstractFileStoreTable copied =
                 newTableSchema.primaryKeys().isEmpty()
                         ? new AppendOnlyFileStoreTable(
                                 fileIO, path, newTableSchema, catalogEnvironment)
                         : new PrimaryKeyFileStoreTable(
                                 fileIO, path, newTableSchema, catalogEnvironment);
-        copied.appliedDynamicOptionKeys = appliedDynamicOptionKeys;
+        copied.appliedDynamicOptionKeys = dynamicOptionKeys;
         if (snapshotCache != null) {
             copied.setSnapshotCache(snapshotCache);
         }
@@ -735,7 +772,7 @@ abstract class AbstractFileStoreTable implements FileStoreTable {
     }
 
     /** Prevents current column declarations from overriding a historical schema's field options. */
-    private static Map<String, String> excludeCurrentSchemaFieldOptions(
+    protected Map<String, String> excludeCurrentSchemaFieldOptions(
             TableSchema historicalSchema, Options options, Set<String> dynamicOptionKeys) {
         // Keep scan and runtime options. These column storage declarations
         // must follow the historical schema, since columns may have been added or dropped.

@@ -30,6 +30,7 @@ import org.apache.paimon.mergetree.compact.SparseUpdateMergeFunction;
 import org.apache.paimon.operation.AbstractFileStoreWrite;
 import org.apache.paimon.operation.FileStoreScan;
 import org.apache.paimon.operation.KeyValueFileStoreScan;
+import org.apache.paimon.options.Options;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.schema.KeyValueFieldsExtractor;
 import org.apache.paimon.schema.TableSchema;
@@ -49,7 +50,12 @@ import org.apache.paimon.utils.RowKindFilter;
 import javax.annotation.Nullable;
 
 import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
 import java.util.function.BiConsumer;
 import java.util.stream.Collectors;
 
@@ -63,6 +69,11 @@ public class PrimaryKeyFileStoreTable extends AbstractFileStoreTable {
 
     private static final long serialVersionUID = 1L;
 
+    @Nullable private PartialUpdateFieldOverrides fieldOptionOverrides;
+
+    // A refresh also replaces persisted field declarations, independently of explicit overrides.
+    private boolean fieldOptionsRefreshed;
+
     @VisibleForTesting
     PrimaryKeyFileStoreTable(FileIO fileIO, Path path, TableSchema tableSchema) {
         this(fileIO, path, tableSchema, CatalogEnvironment.empty());
@@ -74,6 +85,131 @@ public class PrimaryKeyFileStoreTable extends AbstractFileStoreTable {
             TableSchema tableSchema,
             CatalogEnvironment catalogEnvironment) {
         super(fileIO, path, tableSchema, catalogEnvironment);
+    }
+
+    @Override
+    public FileStoreTable copy(TableSchema schema) {
+        if (schema.id() != tableSchema.id()
+                || !isPartialUpdate(tableSchema)
+                || !isPartialUpdate(schema)) {
+            return super.copy(schema);
+        }
+        // A same-schema copy may change just the bucket count. Only bind actual field changes.
+        Map<String, String> changes = fieldChanges(schema.options());
+        Set<String> dynamicOptionKeys = copyDynamicOptionKeys();
+        dynamicOptionKeys.addAll(changes.keySet());
+        return copyWithOptions(schema, changes, dynamicOptionKeys);
+    }
+
+    private Map<String, String> fieldChanges(Map<String, String> options) {
+        Map<String, String> changes = new HashMap<>();
+        Set<String> keys = new HashSet<>(tableSchema.options().keySet());
+        keys.addAll(options.keySet());
+        for (String key : keys) {
+            if (PartialUpdateFieldOverrides.isFieldOption(key)
+                    && !Objects.equals(tableSchema.options().get(key), options.get(key))) {
+                changes.put(key, options.get(key));
+            }
+        }
+        return changes;
+    }
+
+    @Override
+    protected Map<String, String> excludeCurrentSchemaFieldOptions(
+            TableSchema historical, Options options, Set<String> dynamicOptionKeys) {
+        Map<String, String> resolved =
+                super.excludeCurrentSchemaFieldOptions(historical, options, dynamicOptionKeys);
+        if (historical.id() != tableSchema.id()
+                && isPartialUpdate(tableSchema)
+                && isPartialUpdate(historical)) {
+            // Restore the snapshot's declarations before reapplying explicit overrides by ID.
+            // A group can change its protected fields without changing its option key.
+            if (fieldOptionsRefreshed) {
+                PartialUpdateFieldOverrides.restoreHistoricalBindings(
+                        tableSchema, historical, resolved);
+            }
+            for (String key : dynamicOptionKeys) {
+                if (PartialUpdateFieldOverrides.isFieldOption(key)) {
+                    resolved.compute(key, (k, v) -> historical.options().get(k));
+                }
+            }
+        }
+        return resolved;
+    }
+
+    @Override
+    protected FileStoreTable copyWithOptions(
+            TableSchema targetSchema,
+            Map<String, String> dynamicOptions,
+            Set<String> mergedDynamicOptionKeys) {
+        if (!isPartialUpdate(tableSchema) || !isPartialUpdate(targetSchema)) {
+            return super.copyWithOptions(targetSchema, dynamicOptions, mergedDynamicOptionKeys);
+        }
+        // A name can refer to a different field after time travel. Bind new options to the
+        // target schema and preserve existing field ID bindings.
+        boolean selectSnapshot = targetSchema.id() != tableSchema.id();
+        PartialUpdateFieldOverrides updatedOverrides =
+                PartialUpdateFieldOverrides.bind(
+                        fieldOptionOverrides, targetSchema, dynamicOptions, selectSnapshot);
+        if (updatedOverrides != null && selectSnapshot) {
+            Map<String, String> options = new HashMap<>(targetSchema.options());
+            updatedOverrides.apply(targetSchema, options, mergedDynamicOptionKeys, false);
+            targetSchema = targetSchema.copy(options);
+        }
+        return copy(targetSchema, mergedDynamicOptionKeys, updatedOverrides);
+    }
+
+    @Override
+    protected FileStoreTable copyWithLatestSchema(
+            TableSchema latestSchema, Map<String, String> mergedOptions) {
+        if (!isPartialUpdate(tableSchema) || !isPartialUpdate(latestSchema)) {
+            return super.copyWithLatestSchema(latestSchema, mergedOptions);
+        }
+
+        // Restore field options from the latest schema so that sequence groups and their
+        // immutable deletion list stay in sync.
+        for (String key : tableSchema.options().keySet()) {
+            if (PartialUpdateFieldOverrides.isFieldOption(key)
+                    || CoreOptions.PARTIAL_UPDATE_REMOVE_RECORD_ON_SEQUENCE_GROUP
+                            .key()
+                            .equals(key)) {
+                mergedOptions.compute(key, (k, v) -> latestSchema.options().get(k));
+            }
+        }
+
+        // Bind runtime changes to the current schema before applying them to the latest schema.
+        // fieldChanges captures removals and dynamicOptions includes explicit same-value settings.
+        Map<String, String> runtime = fieldChanges(coreOptions().toMap());
+        runtime.putAll(coreOptions().toConfiguration().dynamicOptions());
+        PartialUpdateFieldOverrides updatedOverrides =
+                PartialUpdateFieldOverrides.bind(fieldOptionOverrides, tableSchema, runtime, false);
+        Set<String> dynamicOptionKeys = copyDynamicOptionKeys();
+        if (updatedOverrides != null) {
+            updatedOverrides.apply(latestSchema, mergedOptions, dynamicOptionKeys, true);
+        }
+        PrimaryKeyFileStoreTable refreshed =
+                copy(latestSchema.copy(mergedOptions), dynamicOptionKeys, updatedOverrides);
+        refreshed.fieldOptionsRefreshed =
+                fieldOptionsRefreshed || latestSchema.id() != tableSchema.id();
+        return refreshed;
+    }
+
+    private PrimaryKeyFileStoreTable copy(
+            TableSchema schema,
+            Set<String> dynamicOptionKeys,
+            @Nullable PartialUpdateFieldOverrides fieldOptionOverrides) {
+        PrimaryKeyFileStoreTable copied =
+                (PrimaryKeyFileStoreTable) super.copy(schema, dynamicOptionKeys);
+        copied.fieldOptionOverrides = fieldOptionOverrides;
+        copied.fieldOptionsRefreshed = fieldOptionsRefreshed;
+        return copied;
+    }
+
+    private static boolean isPartialUpdate(TableSchema schema) {
+        return !schema.primaryKeys().isEmpty()
+                && CoreOptions.MergeEngine.PARTIAL_UPDATE
+                        .toString()
+                        .equalsIgnoreCase(schema.options().get(CoreOptions.MERGE_ENGINE.key()));
     }
 
     @Override
