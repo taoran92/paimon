@@ -800,6 +800,14 @@ def _load_source_plan(source, ordinal, name, resources, *, open_source, extra_da
             "extra_dataset_fields": text_fields, "metadata": metadata}
 
 
+def _open_import_commit(stack, builder):
+    commit = stack.enter_context(closing(builder.new_commit()))
+    # Open the lazy committer so the backend validates its options before
+    # either the driver or Ray workers write files.
+    commit._prepare([])
+    return commit
+
+
 def _import_sources(connection, table_name, sources, batch_size, options,
                     source_options, tag_name, parallelism=1,
                     dataset_name=None, extra_dataset_fields=None,
@@ -893,11 +901,9 @@ def _import_sources(connection, table_name, sources, batch_size, options,
         if not append:
             frames = _initial_import_table(frames)
             episodes = _initial_import_table(episodes)
-        commit = frames.new_batch_write_builder().new_commit()
-        stack.callback(commit.close)
+        commit = _open_import_commit(stack, frames.new_batch_write_builder())
         episode_builder = episodes.new_batch_write_builder()
-        episode_commit = episode_builder.new_commit()
-        stack.callback(episode_commit.close)
+        episode_commit = _open_import_commit(stack, episode_builder)
         episode_write = episode_builder.new_write()
         stack.callback(episode_write.close)
         episode_commit_started = False

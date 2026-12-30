@@ -1307,7 +1307,8 @@ def test_merge_normalizes_task_text_columns(setup, custom_source):
 
 
 @pytest.mark.parametrize("import_parallelism", [1, 2], indirect=True)
-def test_invalid_commit_options_fail_before_preparing_files(setup, import_parallelism):
+@pytest.mark.parametrize("option", ["commit.max-retries", "manifest.target-file-size"])
+def test_invalid_commit_options_fail_before_preparing_files(setup, import_parallelism, option):
     from pypaimon.multimodal.lerobot import aggregate, ray_loader
 
     conn, sources = setup
@@ -1316,11 +1317,26 @@ def test_invalid_commit_options_fail_before_preparing_files(setup, import_parall
         with pytest.raises(ValueError):
             conn.load_from_lerobot(
                 "merged", sources, parallelism=import_parallelism,
-                options={"commit.max-retries": "invalid"})
+                options={option: "invalid"})
         serial.assert_not_called()
         parallel.assert_not_called()
     table = conn.get_table("merged_frames").raw_table
     assert table.snapshot_manager().get_latest_snapshot() is None
+
+
+def test_append_checks_episode_commit_options_before_preparing_frames(setup):
+    from pypaimon.schema.schema_change import SchemaChange
+
+    conn, sources = setup
+    conn.load_from_lerobot("robot", sources[0])
+    conn.catalog.alter_table(conn._identifier("robot_episodes"), [
+        SchemaChange.set_option("commit.timeout", "invalid"),
+    ])
+    before = group_versions(conn, "robot")
+    with patch.object(aggregate, "_prepare_dataset", side_effect=AssertionError("unexpected frame preparation")):
+        with pytest.raises(ValueError):
+            conn.append_to_lerobot("robot", sources[1])
+    assert group_versions(conn, "robot") == before
 
 
 @pytest.mark.parametrize("import_parallelism", [1, 2], indirect=True)
